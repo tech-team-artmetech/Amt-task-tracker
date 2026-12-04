@@ -305,6 +305,12 @@ export async function initDatabase(): Promise<void> {
   }
 
   try {
+    await db.execute(sql`ALTER TABLE board_tasks ADD COLUMN not_assigned_on text;`);
+  } catch {
+    // Column already exists
+  }
+
+  try {
     await db.execute(sql`ALTER TABLE board_tasks ADD COLUMN admin_approved integer DEFAULT 0;`);
   } catch {
     // Column already exists
@@ -374,7 +380,8 @@ export async function initDatabase(): Promise<void> {
       completed_quantity integer DEFAULT 0,
       admin_approved integer DEFAULT 0,
       admin_approved_by text,
-      admin_approved_at text
+      admin_approved_at text,
+      not_assigned_on text
     );
   `);
 
@@ -1674,6 +1681,42 @@ function isEmployeeColumn(employeeName: string, user?: User | null): boolean {
   return isUserOwnColumn(employeeName, user);
 }
 
+// Same matching as the board screen uses to decide whose column is whose (matchesEmployee in BoardView).
+function matchesColumnOwner(columnName: string, user: User): boolean {
+  if (!columnName || !user?.name) return false;
+  const col = columnName.trim().toLowerCase();
+  const usr = user.name.trim().toLowerCase();
+  const emailPrefix = user.email ? user.email.split('@')[0].trim().toLowerCase() : '';
+  if (col === usr) return true;
+  if (emailPrefix && col === emailPrefix) return true;
+  const colFirst = col.split(' ')[0];
+  const usrFirst = usr.split(' ')[0];
+  if (colFirst && colFirst === usrFirst) return true;
+  if (colFirst && colFirst === usr) return true;
+  if (usrFirst && usrFirst === col) return true;
+  return false;
+}
+
+// Admins and managers can tick tasks on any column; everyone else only on their own column.
+async function assertCanTickColumn(columnId: string, user: User): Promise<void> {
+  if (user.role === 'admin' || user.role === 'manager') return;
+  const colRows = await db
+    .select({ employeeName: boardColumns.employeeName })
+    .from(boardColumns)
+    .where(eq(boardColumns.id, columnId))
+    .limit(1);
+  if (colRows.length === 0 || !matchesColumnOwner(colRows[0].employeeName, user)) {
+    throw new Error('You can only tick tasks in your own column.');
+  }
+}
+
+// Finishing or approving can't be done on a past day for a task marked "Not assigned" there.
+function assertNotNotAssignedOnPastDay(notAssignedOn: string | null | undefined, forDate: string): void {
+  if (notAssignedOn && forDate < getOfficeTodayString() && notAssignedOn <= forDate) {
+    throw new Error("This task was marked Not assigned on that day, so it can't be finished there.");
+  }
+}
+
 export async function getBoard(selectedDate?: string, requestingUser?: User | null): Promise<BoardData> {
   await ensureDatabaseReady();
   await syncTeamColumns();
@@ -1722,7 +1765,9 @@ export async function getBoard(selectedDate?: string, requestingUser?: User | nu
         and(
           eq(boardTasks.columnId, col.id),
           sql`(${boardTasks.assignedDate} IS NULL OR ${boardTasks.assignedDate} <= ${targetDate})`,
-          sql`(${boardTasks.completed} = 0 OR ${boardTasks.completedAt} IS NULL OR SUBSTR(${boardTasks.completedAt}, 1, 10) >= ${targetDate})`
+          sql`(${boardTasks.completed} = 0 OR ${boardTasks.completedAt} IS NULL OR SUBSTR(${boardTasks.completedAt}, 1, 10) >= ${targetDate})`,
+          // A task marked "Not assigned" stays up to the day it was marked and doesn't carry forward after it.
+          sql`(${boardTasks.notAssignedOn} IS NULL OR ${boardTasks.notAssignedOn} >= ${targetDate})`
         )
       )
       .orderBy(asc(boardTasks.sortOrder));
@@ -1781,6 +1826,7 @@ export async function getBoard(selectedDate?: string, requestingUser?: User | nu
         adminApproved: Boolean((t as any).adminApproved),
         adminApprovedBy: (t as any).adminApprovedBy || null,
         adminApprovedAt: (t as any).adminApprovedAt || null,
+        notAssigned: Boolean(t.notAssignedOn && t.notAssignedOn <= targetDate),
         comments: rawComments.map((c: any) => ({
           id: c.id,
           taskId: c.taskId,
@@ -1936,7 +1982,9 @@ export async function getBoard(selectedDate?: string, requestingUser?: User | nu
 
       let conditions = [
         sql`(${boardTasks.assignedDate} IS NULL OR ${boardTasks.assignedDate} <= ${dStr})`,
-        sql`(${boardTasks.completed} = 0 OR ${boardTasks.completedAt} IS NULL OR SUBSTR(${boardTasks.completedAt}, 1, 10) >= ${dStr})`
+        sql`(${boardTasks.completed} = 0 OR ${boardTasks.completedAt} IS NULL OR SUBSTR(${boardTasks.completedAt}, 1, 10) >= ${dStr})`,
+        // Tasks marked "Not assigned" are left out of the counts from the day they were marked.
+        sql`(${boardTasks.notAssignedOn} IS NULL OR ${boardTasks.notAssignedOn} > ${dStr})`
       ];
 
       if (requestingUser && requestingUser.role !== 'admin' && requestingUser.role !== 'manager') {
@@ -1988,6 +2036,7 @@ export async function getBoard(selectedDate?: string, requestingUser?: User | nu
 
   for (const col of displayedColumns) {
     for (const t of col.tasks) {
+      if (t.notAssigned) continue;
       if (t.isGivenToday) dailyTotalGiven++;
       if (t.isCarriedForward) dailyTotalCarried++;
       if (t.completed) dailyTotalFinished++;
@@ -2054,7 +2103,8 @@ async function placeNewTasksForDay(tx: any, columnId: string, day: string, newTa
 
   const isShownOnDay = (t: any) =>
     (!t.assignedDate || t.assignedDate <= day) &&
-    (t.completed === 0 || !t.completedAt || t.completedAt.substring(0, 10) >= day);
+    (t.completed === 0 || !t.completedAt || t.completedAt.substring(0, 10) >= day) &&
+    (!t.notAssignedOn || t.notAssignedOn >= day);
 
   const existing = columnTasks.filter((t: any) => isShownOnDay(t) && !newIds.has(t.id));
   const added = newTaskIds.map((id) => columnTasks.find((t: any) => t.id === id)).filter(Boolean);
@@ -2507,7 +2557,7 @@ export async function adminEditBoard(
           .where(eq(boardTasks.id, action.taskId))
           .limit(1);
 
-        if (taskRow.length > 0 && taskRow[0].completed === 0) {
+        if (taskRow.length > 0 && taskRow[0].completed === 0 && !taskRow[0].notAssignedOn) {
           // Advance assignedDate to todayStr so it is removed from past dates (where assignedDate <= targetDate),
           // but remains preserved in today's active tasklist!
           await tx
@@ -2625,6 +2675,7 @@ export async function toggleTaskCompleted(
       assignedDate: boardTasks.assignedDate,
       totalQuantity: boardTasks.totalQuantity,
       completedQuantity: boardTasks.completedQuantity,
+      notAssignedOn: boardTasks.notAssignedOn,
     })
     .from(boardTasks)
     .where(eq(boardTasks.id, taskId))
@@ -2635,6 +2686,7 @@ export async function toggleTaskCompleted(
   }
 
   const task = taskRows[0];
+  await assertCanTickColumn(task.columnId, user);
   const parsedQty = extractTaskQuantity(task.text);
   const curTotalQty = totalQuantity !== undefined && totalQuantity > 0
     ? totalQuantity
@@ -2658,6 +2710,9 @@ export async function toggleTaskCompleted(
   }
 
   const targetDate = (forDate && /^\d{4}-\d{2}-\d{2}$/.test(forDate)) ? forDate : getRelativeDateString(0);
+  if (nextStatus || nextCompletedQty > 0) {
+    assertNotNotAssignedOnPastDay(task.notAssignedOn, targetDate);
+  }
   const now = new Date().toISOString();
   const completedAtTimestamp = nextStatus
     ? (forDate && forDate !== getRelativeDateString(0) ? `${forDate}T16:00:00.000Z` : now)
@@ -2670,6 +2725,11 @@ export async function toggleTaskCompleted(
     totalQuantity: curTotalQty,
     completedQuantity: nextCompletedQty,
   };
+
+  // Finished (or partly done) means the work did arrive, so it can't also be "Not assigned".
+  if (nextStatus || nextCompletedQty > 0) {
+    updateFields.notAssignedOn = null;
+  }
 
   // If task is unchecked (not completed), automatically uncheck and revoke admin approval as well
   if (!nextStatus) {
@@ -2718,6 +2778,49 @@ export async function toggleTaskCompleted(
   return getBoard(targetDate, user);
 }
 
+// Marks a task "Not assigned" (its work never arrived) or clears that mark.
+// Only on today's board (office time): past days stay locked and future work hasn't arrived yet.
+// A marked task stays on today's board with its label and stops carrying forward from tomorrow.
+export async function setTaskNotAssigned(
+  taskId: string,
+  notAssigned: boolean,
+  forDate: string | undefined,
+  user: User
+): Promise<BoardData> {
+  await ensureDatabaseReady();
+  const officeToday = getOfficeTodayString();
+  if (forDate !== officeToday) {
+    throw new Error("Not assigned can only be changed on today's board.");
+  }
+
+  const taskRows = await db.select().from(boardTasks).where(eq(boardTasks.id, taskId)).limit(1);
+  if (taskRows.length === 0) {
+    throw new Error('Task not found.');
+  }
+  const task = taskRows[0];
+  await assertCanTickColumn(task.columnId, user);
+
+  if (task.assignedDate && task.assignedDate > officeToday) {
+    throw new Error("Not assigned can only be changed on today's board.");
+  }
+
+  if (notAssigned) {
+    if (task.completed === 1 || Number(task.completedQuantity || 0) > 0) {
+      throw new Error('A finished or partly done task can\'t be marked Not assigned. Untick Finished first.');
+    }
+    await db.update(boardTasks).set({ notAssignedOn: officeToday }).where(eq(boardTasks.id, taskId));
+  } else {
+    if (task.notAssignedOn && task.notAssignedOn < officeToday) {
+      throw new Error('This task was marked Not assigned on an earlier day, which is locked.');
+    }
+    await db.update(boardTasks).set({ notAssignedOn: null }).where(eq(boardTasks.id, taskId));
+  }
+
+  broadcastBoardUpdate();
+  saveDatabase(true);
+  return getBoard(officeToday, user);
+}
+
 export async function adminApproveTask(
   taskId: string,
   approved: boolean,
@@ -2730,6 +2833,10 @@ export async function adminApproveTask(
     throw new Error('Task not found.');
   }
   const task = taskRows[0];
+  const approveDate = (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) ? targetDate : getOfficeTodayString();
+  if (approved) {
+    assertNotNotAssignedOnPastDay(task.notAssignedOn, approveDate);
+  }
 
   const now = new Date().toISOString();
   const updateData: any = {
@@ -2741,6 +2848,9 @@ export async function adminApproveTask(
   if (approved && !task.completed) {
     updateData.completed = 1;
     updateData.completedAt = now;
+  }
+  if (approved) {
+    updateData.notAssignedOn = null;
   }
 
   await db
@@ -2966,6 +3076,8 @@ export async function getMonthlyEmployeeReport(
     // 1) Assigned in this month: assignedDate starts with targetYm
     // 2) OR assigned before this month, and was still unfinished or completed during this month
     const monthTasks = allColTasks.filter((t: any) => {
+      // Work marked "Not assigned" never reached the person, so it is left out of every count.
+      if (t.notAssignedOn) return false;
       const aDate = t.assignedDate || todayStr;
       if (aDate.startsWith(targetYm)) return true;
       if (aDate < monthStart) {

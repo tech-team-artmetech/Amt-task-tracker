@@ -23,6 +23,7 @@ import {
   Users,
   ShieldCheck,
   UserCheck,
+  UserX,
   ChevronUp,
   ChevronDown,
   ChevronsUp,
@@ -63,6 +64,7 @@ interface BoardViewProps {
   onDeleteComment?: (taskId: string, commentId: string) => Promise<void>;
   onToggleTaskComplete?: (taskId: string, completed?: boolean, completedQuantity?: number, totalQuantity?: number) => Promise<void>;
   onApproveTask?: (taskId: string, approved: boolean) => Promise<void>;
+  onSetNotAssigned?: (taskId: string, notAssigned: boolean) => Promise<void>;
   onBoardUpdated?: (board: BoardData) => void;
   isAssignModalOpen?: boolean;
   setIsAssignModalOpen?: (open: boolean) => void;
@@ -103,6 +105,7 @@ export const BoardView: React.FC<BoardViewProps> = ({
   onDeleteComment,
   onToggleTaskComplete,
   onApproveTask,
+  onSetNotAssigned,
   onBoardUpdated,
   isAssignModalOpen: propsIsAssignOpen,
   setIsAssignModalOpen: propsSetIsAssignOpen,
@@ -232,6 +235,21 @@ export const BoardView: React.FC<BoardViewProps> = ({
     }
   };
 
+  const [notAssignedBusyIds, setNotAssignedBusyIds] = useState<Record<string, boolean>>({});
+  const handleToggleNotAssigned = async (taskId: string, nextNotAssigned: boolean) => {
+    if (!onSetNotAssigned || notAssignedBusyIds[taskId]) return;
+    setNotAssignedBusyIds((prev) => ({ ...prev, [taskId]: true }));
+    try {
+      await onSetNotAssigned(taskId, nextNotAssigned);
+    } finally {
+      setNotAssignedBusyIds((prev) => {
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    }
+  };
+
   const handleToggleAdminApprove = async (
     taskId: string,
     nextApproved: boolean,
@@ -261,6 +279,8 @@ export const BoardView: React.FC<BoardViewProps> = ({
 
   const todayString = new Date().toLocaleDateString('en-CA');
   const isPastDate = Boolean(selectedDate && selectedDate < todayString);
+  // "Not assigned" can only be ticked on today's board: past days are locked and future work hasn't arrived.
+  const isTodayBoard = !selectedDate || selectedDate === todayString;
 
   // If viewing a past date, hide and reset the Today filter
   useEffect(() => {
@@ -359,11 +379,13 @@ export const BoardView: React.FC<BoardViewProps> = ({
   // Compute filter counts across scoped columns
   const allTasksList = visibleColumns.flatMap((c) => c.tasks || []);
   const countAll = allTasksList.length;
-  const countP1 = allTasksList.filter((t) => t.isP1).length;
-  const countGiven = allTasksList.filter((t) => t.isGivenToday).length;
-  const countCarried = allTasksList.filter((t) => t.isCarriedForward).length;
-  const countFinished = allTasksList.filter((t) => t.completed).length;
-  const countPending = allTasksList.filter((t) => !t.completed).length;
+  // Tasks marked "Not assigned" never reached the person, so they're left out of every count below.
+  const countedTasks = allTasksList.filter((t) => !t.notAssigned);
+  const countP1 = countedTasks.filter((t) => t.isP1).length;
+  const countGiven = countedTasks.filter((t) => t.isGivenToday).length;
+  const countCarried = countedTasks.filter((t) => t.isCarriedForward).length;
+  const countFinished = countedTasks.filter((t) => t.completed).length;
+  const countPending = countedTasks.filter((t) => !t.completed).length;
 
   // ================= COLUMN DRAG & DROP HANDLERS (ADMIN & MANAGER) =================
   const handleColumnDragStart = (e: React.DragEvent, colId: string) => {
@@ -1185,7 +1207,7 @@ export const BoardView: React.FC<BoardViewProps> = ({
 
                     {(() => {
                       // Count units, not cards: "Chhedas x 2" is two items of work.
-                      const unitCounts = column.tasks.map((t) => getTaskUnits(t));
+                      const unitCounts = column.tasks.filter((t) => !t.notAssigned).map((t) => getTaskUnits(t));
                       const completedCount = unitCounts.reduce((sum, u) => sum + u.done, 0);
                       const totalCount = unitCounts.reduce((sum, u) => sum + u.total, 0);
                       return (
@@ -1237,6 +1259,7 @@ export const BoardView: React.FC<BoardViewProps> = ({
               <div className="p-3 flex flex-col gap-2 min-h-64 flex-1">
                 {(() => {
                   const displayedTasks = column.tasks.filter((t) => {
+                    if (taskFilter !== 'all' && t.notAssigned) return false;
                     if (taskFilter === 'p1') return Boolean(t.isP1);
                     if (taskFilter === 'given') return Boolean(t.isGivenToday);
                     if (taskFilter === 'carried') return Boolean(t.isCarriedForward);
@@ -1266,7 +1289,15 @@ export const BoardView: React.FC<BoardViewProps> = ({
                   }
 
                   return displayedTasks.map((task, idx) => {
-                    const isTopPriority = idx === 0 && !task.completed;
+                    const isTopPriority = idx === 0 && !task.completed && !task.notAssigned;
+                    // On a past day, a task marked "Not assigned" there is locked: it can't be finished or approved.
+                    const lockedNotAssigned = Boolean(task.notAssigned && isPastDate);
+                    const showNotAssignedBox =
+                      isTodayBoard &&
+                      canToggleThisColumn &&
+                      Boolean(onSetNotAssigned) &&
+                      !task.completed &&
+                      !((task.completedQuantity || 0) > 0);
                     const isDragging = draggedTaskId === task.id;
                     const isOverThisTask = dragOverTaskId === task.id;
 
@@ -1289,6 +1320,8 @@ export const BoardView: React.FC<BoardViewProps> = ({
                         className={`group relative rounded-xl sm:rounded-2xl border transition-all p-2 sm:p-3.5 select-none touch-manipulation ${
                           task.completed
                             ? 'bg-slate-50/80 border-slate-200 text-slate-400'
+                            : task.notAssigned
+                            ? 'bg-violet-50/40 border-dashed border-violet-300'
                             : isTopPriority
                             ? 'bg-white border-slate-300 shadow-sm ring-1 ring-slate-200/80'
                             : 'bg-white border-slate-200/90 shadow-2xs hover:border-slate-300'
@@ -1312,6 +1345,18 @@ export const BoardView: React.FC<BoardViewProps> = ({
                               </span>
                             ) : null}
 
+                            {/* Not Assigned Tag: the work never arrived, so it doesn't carry forward */}
+                            {task.notAssigned && (
+                              <span
+                                id={`badge-not-assigned-${task.id}`}
+                                className="inline-flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold uppercase tracking-wider bg-violet-100 text-violet-800 border border-violet-300"
+                                title="The work for this task never arrived. It won't carry forward to the next day."
+                              >
+                                <UserX className="w-2.5 h-2.5 sm:w-3 sm:h-3 stroke-[2.5]" />
+                                <span>Not assigned</span>
+                              </span>
+                            )}
+
                             {/* Carried Forward from Prior Day Tag */}
                             {task.isCarriedForward && (
                               <span
@@ -1324,15 +1369,16 @@ export const BoardView: React.FC<BoardViewProps> = ({
                               </span>
                             )}
 
-                            {/* Given on This Date Tag */}
-                            {task.isGivenToday && (
+                            {/* Given on This Date Tag: only on today's board. On a past day, a task without
+                                a "From" label was simply given that day, so it needs no label. */}
+                            {task.isGivenToday && !isPastDate && (
                               <span
                                 id={`badge-given-${task.id}`}
                                 className="inline-flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200"
-                                title={`Assigned on ${task.originalAssignedDate || selectedDate}`}
+                                title={`Given on ${task.originalAssignedDate || selectedDate}`}
                               >
                                 <Calendar className="w-2 h-2 sm:w-2.5 sm:h-2.5 text-blue-600" />
-                                <span>{isPastDate ? 'Assigned' : 'Today'}</span>
+                                <span>Today</span>
                               </span>
                             )}
 
@@ -1433,6 +1479,34 @@ export const BoardView: React.FC<BoardViewProps> = ({
 
                         {/* Interactive Checkbox + Task Text */}
                         <div className="flex items-start gap-2.5 my-1">
+                          {/* Not Assigned Checkbox (violet): tick when the work never arrived; today's board only */}
+                          {showNotAssignedBox && (
+                            <button
+                              type="button"
+                              id={`btn-not-assigned-${task.id}`}
+                              aria-label="Not assigned"
+                              aria-pressed={Boolean(task.notAssigned)}
+                              disabled={Boolean(notAssignedBusyIds[task.id])}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleNotAssigned(task.id, !task.notAssigned);
+                              }}
+                              className={`mt-0.5 w-4 h-4 sm:w-5 sm:h-5 rounded border flex items-center justify-center transition-all flex-shrink-0 cursor-pointer ${
+                                task.notAssigned
+                                  ? 'bg-violet-600 border-violet-600 text-white shadow-xs ring-1 ring-violet-500/30 hover:bg-violet-700'
+                                  : 'bg-white border-violet-400 hover:border-violet-600 hover:bg-violet-50/60 text-violet-300 hover:text-violet-600'
+                              } ${notAssignedBusyIds[task.id] ? 'opacity-40 cursor-wait' : ''}`}
+                              title={
+                                task.notAssigned
+                                  ? 'Marked Not assigned (click to undo, it will carry forward again)'
+                                  : "Not assigned: tick if this work never arrived today, so it doesn't carry forward"
+                              }
+                            >
+                              <UserX className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 stroke-[2.5]" />
+                            </button>
+                          )}
+
+                          {!lockedNotAssigned && (
                           <button
                             type="button"
                             id={`btn-check-task-${task.id}`}
@@ -1489,9 +1563,10 @@ export const BoardView: React.FC<BoardViewProps> = ({
                               />
                             )}
                           </button>
+                          )}
 
                           {/* Checkbox 2: Blue Admin Approval Checkbox (Only available to Admin) */}
-                          {isAdmin && (
+                          {isAdmin && !lockedNotAssigned && (
                             <button
                               type="button"
                               id={`btn-admin-approve-${task.id}`}
@@ -1551,6 +1626,8 @@ export const BoardView: React.FC<BoardViewProps> = ({
                                   className={`leading-relaxed whitespace-pre-wrap text-[11px] sm:text-xs ${
                                     task.completed
                                       ? 'line-through text-slate-400 font-normal'
+                                      : task.notAssigned
+                                      ? 'font-medium text-slate-500'
                                       : 'font-medium text-slate-800'
                                   }`}
                                 >

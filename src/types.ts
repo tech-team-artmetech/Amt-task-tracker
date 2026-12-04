@@ -46,6 +46,7 @@ export interface BoardTask {
   adminApproved?: boolean;
   adminApprovedBy?: string | null;
   adminApprovedAt?: string | null;
+  notAssigned?: boolean;
 }
 
 export interface BoardColumn {
