@@ -21,6 +21,7 @@ import {
   addTaskComment,
   deleteTaskComment,
   toggleTaskCompleted,
+  setTaskNotAssigned,
   adminApproveTask,
   getManagers,
   getManagerAssignments,
@@ -550,6 +551,23 @@ async function startServer() {
       } catch (err: any) {
         console.error('[Delete Comment Error]', err);
         res.status(500).json({ error: err.message || 'Failed to delete comment.' });
+      }
+    }
+  );
+
+  // PATCH /api/tasks/:taskId/not-assigned: Mark a task's work as never arrived, or clear it (today's board only)
+  app.patch(
+    '/api/tasks/:taskId/not-assigned',
+    authMiddleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { taskId } = req.params;
+        const { notAssigned, date } = req.body || {};
+        const updatedBoard = await setTaskNotAssigned(taskId, Boolean(notAssigned), date, req.user!);
+        res.json({ success: true, board: updatedBoard });
+      } catch (err: any) {
+        console.error('[Not Assigned Error]', err);
+        res.status(400).json({ error: err.message || 'Failed to update the task.' });
       }
     }
   );

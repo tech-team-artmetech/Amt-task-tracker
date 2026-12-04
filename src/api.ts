@@ -238,6 +238,20 @@ export const api = {
     );
   },
 
+  async setTaskNotAssigned(
+    taskId: string,
+    notAssigned: boolean,
+    date?: string
+  ): Promise<{ success: boolean; board: BoardData }> {
+    return request<{ success: boolean; board: BoardData }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/not-assigned`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ notAssigned, date }),
+      }
+    );
+  },
+
   async approveTask(
     taskId: string,
     approved: boolean,

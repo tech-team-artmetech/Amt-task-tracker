@@ -45,6 +45,9 @@ export const boardTasks = sqliteTable('board_tasks', {
   adminApproved: integer('admin_approved').default(0),
   adminApprovedBy: text('admin_approved_by'),
   adminApprovedAt: text('admin_approved_at'),
+  // Office date on which the task was marked "Not assigned" (its work never arrived).
+  // It stays on the board up to that day and stops carrying forward after it.
+  notAssignedOn: text('not_assigned_on'),
 });
 
 export const taskComments = sqliteTable('task_comments', {

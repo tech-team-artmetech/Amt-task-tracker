@@ -269,6 +269,7 @@ export default function App() {
                 adminApproved: nextDone ? t.adminApproved : false,
                 adminApprovedBy: nextDone ? t.adminApprovedBy : null,
                 adminApprovedAt: nextDone ? t.adminApprovedAt : null,
+                notAssigned: nextDone || nextQty > 0 ? false : t.notAssigned,
               };
             }
             return t;
@@ -294,6 +295,27 @@ export default function App() {
     }
   };
 
+  // Mark a task "Not assigned" (its work never arrived) or undo it. Today's board only.
+  const handleSetNotAssigned = async (taskId: string, notAssigned: boolean) => {
+    if (board) {
+      setBoard({
+        ...board,
+        columns: board.columns.map((col) => ({
+          ...col,
+          tasks: col.tasks.map((t) => (t.id === taskId ? { ...t, notAssigned } : t)),
+        })),
+      });
+    }
+    try {
+      const res = await api.setTaskNotAssigned(taskId, notAssigned, selectedDate || board?.currentDate);
+      setBoard(res.board);
+    } catch (err: any) {
+      console.error('Not assigned error', err);
+      showToast(err.message || 'Failed to update the task', 'error');
+      await fetchBoard(true, selectedDate);
+    }
+  };
+
   // Admin Approves / Unapproves Task
   const handleApproveTask = async (taskId: string, approved: boolean) => {
     // Optimistic UI update for instant feedback
@@ -309,6 +331,7 @@ export default function App() {
                 adminApproved: approved,
                 adminApprovedBy: approved ? (currentUser?.name || 'Admin') : null,
                 completed: approved ? true : t.completed,
+                notAssigned: approved ? false : t.notAssigned,
               };
             }
             return t;
@@ -471,7 +494,7 @@ export default function App() {
           <BoardView
             board={board}
             user={currentUser}
-            selectedDate={selectedDate || board?.currentDate || new Date().toISOString().slice(0, 10)}
+            selectedDate={selectedDate || board?.currentDate || new Date().toLocaleDateString('en-CA')}
             onSelectDate={handleSelectDate}
             onOpenUpload={() => setIsUploadOpen(true)}
             onReorder={handleReorder}
@@ -480,6 +503,7 @@ export default function App() {
             onDeleteComment={handleDeleteComment}
             onToggleTaskComplete={handleToggleTaskComplete}
             onApproveTask={handleApproveTask}
+            onSetNotAssigned={handleSetNotAssigned}
             isAssignModalOpen={isAssignModalOpen}
             setIsAssignModalOpen={setIsAssignModalOpen}
             isReportModalOpen={isReportModalOpen}
