@@ -1369,15 +1369,16 @@ export const BoardView: React.FC<BoardViewProps> = ({
                               </span>
                             )}
 
-                            {/* Given on This Date Tag */}
-                            {task.isGivenToday && (
+                            {/* Given on This Date Tag: only on today's board. On a past day, a task without
+                                a "From" label was simply given that day, so it needs no label. */}
+                            {task.isGivenToday && !isPastDate && (
                               <span
                                 id={`badge-given-${task.id}`}
                                 className="inline-flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200"
                                 title={`Given on ${task.originalAssignedDate || selectedDate}`}
                               >
                                 <Calendar className="w-2 h-2 sm:w-2.5 sm:h-2.5 text-blue-600" />
-                                <span>{isPastDate ? 'Given' : 'Today'}</span>
+                                <span>Today</span>
                               </span>
                             )}
 
